@@ -1,0 +1,10 @@
+[Applet Factory]
+Id=DataUsageAppletFactory
+Location=@EXEC_PATH@
+Name=Data Usage
+Description=Shows today's data usage and enforces a daily limit
+
+[DataUsageApplet]
+Name=Data Usage
+Description=Shows today's data usage and enforces a daily limit
+Icon=utilities-system-monitor

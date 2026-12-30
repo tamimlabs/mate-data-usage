@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+import json
+import os
+import re
+import subprocess
+import sys
+
+XDG_DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+XDG_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+CONFIG_DIR = os.path.join(XDG_CONFIG_HOME, "data-usage")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+STATE_DIR = os.path.join(XDG_DATA_HOME, "data-usage")
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+BLOCK_FLAG = os.path.join(STATE_DIR, "blocked")
+USAGE_SCRIPT = os.path.join(SCRIPT_DIR, "data-usage-today")
+
+UNITS = {
+    "b": 1,
+    "kb": 1024,
+    "k": 1024,
+    "mb": 1024**2,
+    "m": 1024**2,
+    "gb": 1024**3,
+    "g": 1024**3,
+    "tb": 1024**4,
+    "t": 1024**4,
+}
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            if unit == "B":
+                return f"{n:.0f} B"
+            if unit == "KB":
+                return f"{n:.0f} KB"
+            if unit in ("GB", "TB"):
+                return f"{n:.2f} {unit}"
+            return f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def parse_size(text):
+    s = text.strip().lower().replace(" ", "")
+    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([a-z]*)", s)
+    if not m:
+        raise ValueError(f"invalid size: {text}")
+    value = float(m.group(1))
+    unit = m.group(2) or "gb"
+    if unit not in UNITS:
+        raise ValueError(f"invalid unit: {unit}")
+    return int(value * UNITS[unit])
+
+
+def load_config():
+    try:
+        with open(CONFIG_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_config(cfg):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f)
+    os.replace(tmp, CONFIG_FILE)
+
+
+def usage_status():
+    try:
+        out = subprocess.run(
+            [USAGE_SCRIPT], capture_output=True, text=True, timeout=30
+        )
+        if out.stdout.strip():
+            return out.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def show():
+    cfg = load_config()
+    limit = int(cfg.get("daily_limit_bytes", 0))
+    if limit > 0:
+        print(f"Daily data limit: {human(limit)} (resets at midnight)")
+    else:
+        print("Daily data limit: off")
+    try:
+        with open(STATE_FILE) as f:
+            state = json.load(f)
+        used = int(state.get("rx", 0)) + int(state.get("tx", 0))
+        print(f"Used today: {human(used)}")
+        if limit > 0:
+            remaining = max(limit - used, 0)
+            print(f"Remaining today: {human(remaining)}")
+    except Exception:
+        pass
+    if os.path.exists(BLOCK_FLAG):
+        print("Status: BLOCKED (networking disabled until limit is raised or day resets)")
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("show", "status"):
+        show()
+        return
+    if args[0] in ("-h", "--help", "help"):
+        print(
+            "Usage:\n"
+            "  data-limit set 2GB     set daily limit (plain number = GB)\n"
+            "  data-limit show        show limit, usage and remaining\n"
+            "  data-limit off         disable the limit and restore networking"
+        )
+        return
+    if args[0] in ("off", "none", "unlimited", "disable"):
+        cfg = load_config()
+        cfg["daily_limit_bytes"] = 0
+        save_config(cfg)
+        print("Daily data limit disabled.")
+        status = usage_status()
+        if status:
+            print(status)
+        return
+    if args[0] == "set":
+        if len(args) != 2:
+            print("Usage: data-limit set 2GB", file=sys.stderr)
+            sys.exit(2)
+        try:
+            limit = parse_size(args[1])
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(2)
+        if limit <= 0:
+            print("Error: limit must be greater than zero", file=sys.stderr)
+            sys.exit(2)
+        cfg = load_config()
+        cfg["daily_limit_bytes"] = limit
+        save_config(cfg)
+        print(f"Daily data limit set to {human(limit)} (resets at midnight).")
+        status = usage_status()
+        if status:
+            print(status)
+        return
+    print(f"Unknown command: {args[0]} (try: data-limit --help)", file=sys.stderr)
+    sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

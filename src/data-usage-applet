@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import traceback
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("MatePanelApplet", "4.0")
+
+from gi.repository import GLib, Gtk, MatePanelApplet
+
+XDG_DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+XDG_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+STATE_DIR = os.path.join(XDG_DATA_HOME, "data-usage")
+CONFIG_DIR = os.path.join(XDG_CONFIG_HOME, "data-usage")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+USAGE_SCRIPT = os.path.join(SCRIPT_DIR, "data-usage-today")
+LOG_FILE = os.path.join(STATE_DIR, "applet.log")
+GB = 1024**3
+MB = 1024**2
+
+
+def log_error(msg):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(LOG_FILE, "a") as f:
+            f.write(msg + "\n")
+    except Exception:
+        pass
+
+
+def load_limit():
+    try:
+        with open(CONFIG_FILE) as f:
+            return int(json.load(f).get("daily_limit_bytes", 0))
+    except Exception:
+        return 0
+
+
+def save_limit(limit_bytes):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    try:
+        with open(CONFIG_FILE) as f:
+            cfg = json.load(f)
+    except Exception:
+        cfg = {}
+    cfg["daily_limit_bytes"] = int(limit_bytes)
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f)
+    os.replace(tmp, CONFIG_FILE)
+
+
+def fetch_status():
+    try:
+        r = subprocess.run(
+            [USAGE_SCRIPT, "--json"], capture_output=True, text=True, timeout=25
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return json.loads(r.stdout.strip())
+    except Exception:
+        log_error(traceback.format_exc())
+    return None
+
+
+def build_markup(d):
+    total = GLib.markup_escape_text(d.get("total_h", ""))
+    rx = GLib.markup_escape_text(d.get("rx_h", ""))
+    tx = GLib.markup_escape_text(d.get("tx_h", ""))
+    parts = [
+        '<span foreground="#9aa0a6">Today</span>',
+        f"<b>{total}</b>",
+    ]
+    if d.get("limit", 0) > 0:
+        limit = GLib.markup_escape_text(d.get("limit_h") or "")
+        parts[1] = (
+            f"<b>{total}</b>"
+            f'<span foreground="#9aa0a6">/{limit}</span>'
+        )
+    parts.append(f'<span foreground="#69db7c">\u2193 {rx}</span>')
+    parts.append(f'<span foreground="#ffa94d">\u2191 {tx}</span>')
+    if d.get("over"):
+        if d.get("blocked"):
+            parts.append(
+                '<span foreground="#ff6b6b" weight="bold">BLOCKED</span>'
+            )
+        else:
+            parts.append(
+                '<span foreground="#ff6b6b" weight="bold">LIMIT!</span>'
+            )
+    return "  ".join(parts)
+
+
+def make_preferences_dialog(applet, current, on_saved):
+    limit = load_limit()
+    dialog = Gtk.Dialog(
+        title="Data Usage Preferences",
+        transient_for=applet.get_toplevel(),
+        modal=True,
+        destroy_with_parent=True,
+    )
+    dialog.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+    dialog.add_button("_Save", Gtk.ResponseType.OK)
+    dialog.set_default_response(Gtk.ResponseType.OK)
+    dialog.set_resizable(False)
+
+    grid = Gtk.Grid(row_spacing=10, column_spacing=12)
+    grid.set_border_width(16)
+    dialog.get_content_area().add(grid)
+
+    used = current.get("total_h", "-") if current else "-"
+    used_label = Gtk.Label(label=f"Used today: {used}")
+    used_label.set_xalign(0)
+    grid.attach(used_label, 0, 0, 3, 1)
+
+    enable = Gtk.CheckButton.new_with_label("Enable daily data limit")
+    enable.set_active(limit > 0)
+    grid.attach(enable, 0, 1, 3, 1)
+
+    spin = Gtk.SpinButton.new_with_range(0.1, 100000.0, 0.5)
+    spin.set_digits(2)
+    spin.set_numeric(True)
+    spin.set_hexpand(True)
+
+    unit = Gtk.ComboBoxText.new()
+    unit.append("MB", "MB")
+    unit.append("GB", "GB")
+
+    if limit >= GB:
+        spin.set_value(limit / GB)
+        unit.set_active_id("GB")
+    elif limit > 0:
+        spin.set_value(limit / MB)
+        unit.set_active_id("MB")
+    else:
+        spin.set_value(2.0)
+        unit.set_active_id("GB")
+
+    spin.set_sensitive(enable.get_active())
+    unit.set_sensitive(enable.get_active())
+
+    def on_toggle(btn):
+        active = btn.get_active()
+        spin.set_sensitive(active)
+        unit.set_sensitive(active)
+
+    enable.connect("toggled", on_toggle)
+
+    grid.attach(spin, 0, 2, 2, 1)
+    grid.attach(unit, 2, 2, 1, 1)
+
+    note = Gtk.Label(
+        label=(
+            "Resets daily at midnight. When the limit is reached, networking "
+            "is disabled until you raise the limit or the next day starts."
+        )
+    )
+    note.set_line_wrap(True)
+    note.set_max_width_chars(46)
+    note.set_xalign(0)
+    note.get_style_context().add_class("dim-label")
+    grid.attach(note, 0, 3, 3, 1)
+
+    dialog.show_all()
+
+    def on_response(dlg, response):
+        if response == Gtk.ResponseType.OK:
+            if enable.get_active():
+                value = spin.get_value()
+                factor = GB if (unit.get_active_id() or "GB") == "GB" else MB
+                new_limit = int(round(value * factor))
+            else:
+                new_limit = 0
+            save_limit(new_limit)
+            on_saved()
+        dlg.destroy()
+
+    dialog.connect("response", on_response)
+    return dialog
+
+
+def make_about_dialog(applet):
+    about = Gtk.AboutDialog(transient_for=applet.get_toplevel(), modal=True)
+    about.set_program_name("Data Usage")
+    about.set_version("1.0")
+    about.set_comments(
+        "Shows today's network data usage in the panel and enforces a daily "
+        "limit by disabling networking when it is reached."
+    )
+    about.set_logo_icon_name("utilities-system-monitor")
+    about.connect("response", lambda d, r: d.destroy())
+    about.show_all()
+
+
+def applet_factory(applet, iid, data):
+    try:
+        label = Gtk.Label()
+        label.set_yalign(0.5)
+        label.set_margin_start(8)
+        label.set_margin_end(8)
+        applet.add(label)
+        applet.show_all()
+
+        latest = {"data": None}
+
+        def refresh():
+            d = fetch_status()
+            if d:
+                latest["data"] = d
+                label.set_markup(build_markup(d))
+                tip = f"Used today: {d.get('total_h')}"
+                if d.get("limit", 0) > 0:
+                    remaining = max(d.get("limit", 0) - d.get("total", 0), 0)
+                    tip += (
+                        f"\nLimit: {d.get('limit_h')}"
+                        f"\nRemaining: {format_bytes(remaining)}"
+                    )
+                    if d.get("blocked"):
+                        tip += "\nNetworking is blocked (limit reached)"
+                label.set_tooltip_text(tip)
+            return True
+
+        def format_bytes(n):
+            for unit in ("B", "KB", "MB", "GB", "TB"):
+                if n < 1024 or unit == "TB":
+                    return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.2f} {unit}"
+                n /= 1024
+
+        def on_prefs(_action):
+            dlg = make_preferences_dialog(
+                applet, latest["data"], lambda: (refresh(), None)
+            )
+            dlg.connect("destroy", lambda *_a: None)
+
+        def on_about(_action):
+            make_about_dialog(applet)
+
+        action_group = Gtk.ActionGroup.new("DataUsageActions")
+        prefs_action = Gtk.Action.new("Preferences", "_Preferences", None, None)
+        prefs_action.connect("activate", on_prefs)
+        about_action = Gtk.Action.new("About", "_About", None, None)
+        about_action.connect("activate", on_about)
+        action_group.add_action(prefs_action)
+        action_group.add_action(about_action)
+        applet.setup_menu(
+            "<menuitem name='Item 1' action='Preferences' />"
+            "<menuitem name='Item 2' action='About' />",
+            action_group,
+        )
+        applet._action_group = action_group
+        applet._prefs_action = prefs_action
+        applet._about_action = about_action
+
+        refresh()
+        GLib.timeout_add_seconds(2, refresh)
+        return True
+    except Exception:
+        log_error(traceback.format_exc())
+        return False
+
+
+if __name__ == "__main__":
+    MatePanelApplet.Applet.factory_main(
+        "DataUsageAppletFactory",
+        True,
+        MatePanelApplet.Applet.__gtype__,
+        applet_factory,
+        None,
+    )

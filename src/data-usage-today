@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+XDG_DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+XDG_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+STATE_DIR = os.path.join(XDG_DATA_HOME, "data-usage")
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+CONFIG_FILE = os.path.join(XDG_CONFIG_HOME, "data-usage", "config.json")
+BLOCK_FLAG = os.path.join(STATE_DIR, "blocked")
+LOG_FILE = os.path.join(STATE_DIR, "enforce.log")
+SKIP = {"lo"}
+
+
+def read_counters():
+    counters = {}
+    with open("/proc/net/dev") as f:
+        for line in f.readlines()[2:]:
+            name, data = line.split(":", 1)
+            name = name.strip()
+            if name in SKIP:
+                continue
+            fields = data.split()
+            counters[name] = (int(fields[0]), int(fields[8]))
+    return counters
+
+
+def boot_time():
+    with open("/proc/stat") as f:
+        for line in f:
+            if line.startswith("btime "):
+                return int(line.split()[1])
+    return 0
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def save_state(state):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE_FILE)
+
+
+def load_limit():
+    try:
+        with open(CONFIG_FILE) as f:
+            return int(json.load(f).get("daily_limit_bytes", 0))
+    except Exception:
+        return 0
+
+
+def log_event(msg):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(LOG_FILE, "a") as f:
+            f.write(f"{datetime.now().isoformat(timespec='seconds')} {msg}\n")
+    except Exception:
+        pass
+
+
+def run_nmcli(*args):
+    try:
+        return subprocess.run(
+            ["nmcli", *args], capture_output=True, text=True, timeout=15
+        )
+    except Exception as exc:
+        return subprocess.CompletedProcess(args, 1, "", str(exc))
+
+
+def networking_enabled():
+    r = run_nmcli("networking")
+    return r.returncode == 0 and r.stdout.strip() == "enabled"
+
+
+def enforce_limit(total, limit):
+    flag = os.path.exists(BLOCK_FLAG)
+    if limit > 0 and total >= limit:
+        if not flag:
+            if networking_enabled():
+                r = run_nmcli("networking", "off")
+                if r.returncode != 0:
+                    log_event(f"failed to disable networking: {r.stderr.strip()}")
+                    return
+            with open(BLOCK_FLAG, "w") as f:
+                f.write(datetime.now().isoformat(timespec="seconds"))
+            log_event(f"limit reached ({total} >= {limit}); networking disabled")
+        elif networking_enabled():
+            r = run_nmcli("networking", "off")
+            if r.returncode == 0:
+                log_event("networking re-disabled while blocked")
+    elif flag:
+        r = run_nmcli("networking", "on")
+        if r.returncode == 0:
+            os.remove(BLOCK_FLAG)
+            log_event("limit no longer exceeded; networking enabled")
+        else:
+            log_event(f"failed to enable networking: {r.stderr.strip()}")
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            if unit == "B":
+                return f"{n:.0f} B"
+            if unit == "KB":
+                return f"{n:.0f} KB"
+            if unit in ("GB", "TB"):
+                return f"{n:.2f} {unit}"
+            return f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def main():
+    now = datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    midnight = int(time.mktime(now.replace(hour=0, minute=0, second=0, microsecond=0).timetuple()))
+    counters = read_counters()
+    state = load_state()
+
+    if state is None:
+        if boot_time() >= midnight:
+            rx = sum(c[0] for c in counters.values())
+            tx = sum(c[1] for c in counters.values())
+        else:
+            rx = tx = 0
+        state = {"date": today, "rx": rx, "tx": tx, "ifaces": {}}
+    elif state.get("date") != today:
+        if boot_time() >= midnight:
+            rx = sum(c[0] for c in counters.values())
+            tx = sum(c[1] for c in counters.values())
+        else:
+            rx = tx = 0
+        state = {"date": today, "rx": rx, "tx": tx, "ifaces": {}}
+
+    prev = state.get("ifaces", {})
+    for name, (cur_rx, cur_tx) in counters.items():
+        if name in prev:
+            p_rx, p_tx = prev[name]
+            state["rx"] += cur_rx - p_rx if cur_rx >= p_rx else cur_rx
+            state["tx"] += cur_tx - p_tx if cur_tx >= p_tx else cur_tx
+        else:
+            state["rx"] += cur_rx
+            state["tx"] += cur_tx
+    state["ifaces"] = {n: list(c) for n, c in counters.items()}
+    save_state(state)
+
+    total = state["rx"] + state["tx"]
+    limit = load_limit()
+    enforce_limit(total, limit)
+    over = limit > 0 and total >= limit
+    blocked = os.path.exists(BLOCK_FLAG)
+    if limit > 0:
+        head = f"Today {human(total)}/{human(limit)}"
+    else:
+        head = f"Today {human(total)}"
+    line = f"{head}  \u00b7  \u2193 {human(state['rx'])}   \u2191 {human(state['tx'])}"
+    if over:
+        line += "  \u00b7  BLOCKED" if blocked else "  \u00b7  LIMIT!"
+    if "--json" in sys.argv[1:]:
+        print(
+            json.dumps(
+                {
+                    "date": state["date"],
+                    "rx": state["rx"],
+                    "tx": state["tx"],
+                    "total": total,
+                    "limit": limit,
+                    "blocked": blocked,
+                    "over": over,
+                    "rx_h": human(state["rx"]),
+                    "tx_h": human(state["tx"]),
+                    "total_h": human(total),
+                    "limit_h": human(limit) if limit > 0 else None,
+                    "line": line,
+                }
+            )
+        )
+    else:
+        print(line)
+
+
+if __name__ == "__main__":
+    main()
