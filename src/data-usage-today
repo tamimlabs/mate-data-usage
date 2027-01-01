@@ -129,31 +129,31 @@ def main():
     counters = read_counters()
     state = load_state()
 
-    if state is None:
+    if state is None or state.get("date") != today:
         if boot_time() >= midnight:
             rx = sum(c[0] for c in counters.values())
             tx = sum(c[1] for c in counters.values())
         else:
             rx = tx = 0
-        state = {"date": today, "rx": rx, "tx": tx, "ifaces": {}}
-    elif state.get("date") != today:
-        if boot_time() >= midnight:
-            rx = sum(c[0] for c in counters.values())
-            tx = sum(c[1] for c in counters.values())
-        else:
-            rx = tx = 0
-        state = {"date": today, "rx": rx, "tx": tx, "ifaces": {}}
-
-    prev = state.get("ifaces", {})
-    for name, (cur_rx, cur_tx) in counters.items():
-        if name in prev:
-            p_rx, p_tx = prev[name]
-            state["rx"] += cur_rx - p_rx if cur_rx >= p_rx else cur_rx
-            state["tx"] += cur_tx - p_tx if cur_tx >= p_tx else cur_tx
-        else:
-            state["rx"] += cur_rx
-            state["tx"] += cur_tx
-    state["ifaces"] = {n: list(c) for n, c in counters.items()}
+        state = {
+            "date": today,
+            "rx": rx,
+            "tx": tx,
+            "ifaces": {n: list(c) for n, c in counters.items()},
+        }
+    else:
+        prev = state.get("ifaces", {})
+        for name, (cur_rx, cur_tx) in counters.items():
+            if name in prev:
+                p_rx, p_tx = prev[name]
+                state["rx"] += cur_rx - p_rx if cur_rx >= p_rx else cur_rx
+                state["tx"] += cur_tx - p_tx if cur_tx >= p_tx else cur_tx
+            else:
+                state["rx"] += cur_rx
+                state["tx"] += cur_tx
+        merged = dict(prev)
+        merged.update({n: list(c) for n, c in counters.items()})
+        state["ifaces"] = merged
     save_state(state)
 
     total = state["rx"] + state["tx"]
